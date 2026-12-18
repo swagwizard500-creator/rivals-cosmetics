@@ -4,16 +4,23 @@
 -- Nothing risky runs at load: module requires and hooks only happen when a button is clicked.
 
 local CONFIG = {
-	PlaceId = nil,      -- from recon header; nil = skip check
-	PlaceVersion = nil, -- from recon header; nil = skip check
+	PlaceId = 17625359962, -- from Setup report
+	PlaceVersion = 1112,   -- build the names below were read from; mismatch only warns
 
 	-- Module names to locate by name under ReplicatedStorage / PlayerScripts.
-	-- Names seen in another Rivals script's constants; UNCONFIRMED as real paths until recon shows them.
-	ModuleNames = { "PlayerDataController", "CosmeticLibrary", "WrapController" },
+	-- All four confirmed present by the Setup report (build 1112).
+	ModuleNames = { "PlayerDataController", "CosmeticLibrary", "WrapController", "ItemLibrary" },
 
 	-- Ownership checks forced true for "Unlock all".
 	-- { module = "<ModuleName from ModuleNames>", fn = "<FunctionName>", ret = true }
-	Ownership = {},
+	-- Names confirmed in CosmeticLibrary (build 1112); return type assumed boolean.
+	Ownership = {
+		{ module = "CosmeticLibrary", fn = "OwnsCosmetic", ret = true },
+		{ module = "CosmeticLibrary", fn = "OwnsCosmeticNormally", ret = true },
+		{ module = "CosmeticLibrary", fn = "OwnsCosmeticUniversally", ret = true },
+		{ module = "CosmeticLibrary", fn = "OwnsCosmeticForWeapon", ret = true },
+		{ module = "CosmeticLibrary", fn = "OwnsCosmeticForSomething", ret = true },
+	},
 
 	-- Optional: swallow the game's own equip remote so equipping from the normal menu stays local.
 	EquipRemote = nil,  -- path array, e.g. {"ReplicatedStorage", "Remotes", "<Name>"}
@@ -24,8 +31,34 @@ local CONFIG = {
 	-- GetItems(ctx, category, weapon) -> { "ItemName", ... }  category: "Skin" | "Wrap" | "Charm" | "Finisher"
 	-- EquipLocal(ctx, category, weapon, item)  -- weapon is nil for "Finisher"
 	-- OnEquipRemote(ctx, ...)                  -- receives swallowed equip remote args
-	GetWeapons = nil,
-	GetItems = nil,
+	-- ItemLibrary.Items is confirmed a table; assumed keyed by weapon name (Step 4 prints one entry).
+	GetWeapons = function(ctx)
+		local out = {}
+		for name in ctx.Modules.ItemLibrary.Items do
+			if type(name) == "string" then out[#out + 1] = name end
+		end
+		table.sort(out)
+		return out
+	end,
+	-- shortcut: matches entries by any field equal to the type / weapon name, replace once Step 4 shows the entry layout
+	GetItems = function(ctx, category, weapon)
+		local function has(entry, value)
+			for _, v in entry do
+				if v == value then return true end
+			end
+			return false
+		end
+		local out = {}
+		for name, entry in ctx.Modules.CosmeticLibrary.Cosmetics do
+			if type(name) == "string" and type(entry) == "table" and has(entry, category)
+				and (category ~= "Skin" or has(entry, weapon)) then
+				out[#out + 1] = name
+			end
+		end
+		table.sort(out)
+		return out
+	end,
+	-- UNSET: needs the PlayerDataChanged format from Step 3 (see Setup tab).
 	EquipLocal = nil,
 	OnEquipRemote = nil,
 
@@ -172,11 +205,12 @@ local function persist()
 	if writefile then pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode(save)) end
 end
 
-local adaptersReady = type(CONFIG.GetItems) == "function" and type(CONFIG.EquipLocal) == "function"
-	and type(CONFIG.GetWeapons) == "function"
+local listsReady = type(CONFIG.GetItems) == "function" and type(CONFIG.GetWeapons) == "function"
+local adaptersReady = listsReady and type(CONFIG.EquipLocal) == "function"
 
 local function equip(category, weapon, item)
-	if not adaptersReady then return false, "adapters UNSET" end
+	if not adaptersReady then return false, "local equip not built yet (needs Setup report)" end
+	discoverModules()
 	local ok, e = pcall(CONFIG.EquipLocal, ctx, category, weapon, item)
 	if not ok then return false, tostring(e) end
 	save[category][weapon or "_"] = item
@@ -331,8 +365,8 @@ local function cosmeticPage(tabName, category, perWeapon)
 
 	local function renderItems()
 		clearList(itemList)
-		if not adaptersReady then
-			label("Adapters UNSET.\nRun recon.lua and fill GetWeapons / GetItems / EquipLocal.",
+		if not listsReady then
+			label("Lists UNSET.",
 				{ Size = UDim2.new(1, 0, 0, 40), TextColor3 = C.dim, TextWrapped = true, Parent = itemList })
 			return
 		end
@@ -340,6 +374,7 @@ local function cosmeticPage(tabName, category, perWeapon)
 			label("Pick a weapon.", { Size = UDim2.new(1, 0, 0, 20), TextColor3 = C.dim, Parent = itemList })
 			return
 		end
+		discoverModules()
 		local items, err = safeList(CONFIG.GetItems, category, currentWeapon)
 		if err then status("GetItems: " .. err, C.bad) end
 		local filter = string.lower(search.Text)
@@ -371,7 +406,8 @@ local function cosmeticPage(tabName, category, perWeapon)
 	local function renderWeapons()
 		if not weaponList then return end
 		clearList(weaponList)
-		if not adaptersReady then return end
+		if not listsReady then return end
+		discoverModules()
 		local weapons, err = safeList(CONFIG.GetWeapons)
 		if err then status("GetWeapons: " .. err, C.bad) end
 		for i, w in weapons do
@@ -396,7 +432,7 @@ local cosmeticPages = {
 	cosmeticPage("Skins", "Skin", true),
 	cosmeticPage("Wraps", "Wrap", true),
 	cosmeticPage("Charms", "Charm", true),
-	cosmeticPage("Kill Effects", "Finisher", false),
+	cosmeticPage("Kill Effects", "Finisher", true),
 }
 
 -- Settings page
@@ -480,17 +516,38 @@ end
 local function log(line)
 	report[#report + 1] = line
 end
+-- compact, cycle-safe, size-capped dump of any value
+local function dump(v, depth, seen)
+	depth = depth or 3
+	seen = seen or {}
+	if type(v) == "string" then return string.format("%q", v) end
+	if typeof(v) == "Instance" then return "<" .. v:GetFullName() .. ">" end
+	if type(v) ~= "table" then return tostring(v) end
+	if seen[v] then return "<cycle>" end
+	if depth <= 0 then return "{...}" end
+	seen[v] = true
+	local parts, n = {}, 0
+	for k, val in v do
+		n += 1
+		if n > 40 then parts[#parts + 1] = "..." break end
+		parts[#parts + 1] = tostring(k) .. "=" .. dump(val, depth - 1, seen)
+	end
+	seen[v] = nil
+	return "{" .. table.concat(parts, ", ") .. "}"
+end
+local lastEquip -- args of the last EquipCosmetic seen in Step 3
 
 local setup = addTab("Setup")
 local setupList = scrollList(setup, { Size = UDim2.fromScale(1, 1) })
-label("Do steps 1 to 3 in order, then click Copy report and paste it to me.",
+label("Do Step 3, then Step 4, then click Copy report and paste it to me.",
 	{ Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1, TextColor3 = C.dim, TextSize = 12, Parent = setupList })
 local step1 = button("Step 1: Scan game (safe)", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 2, Parent = setupList })
 local step2 = button("Step 2: Read cosmetic modules", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 3, Parent = setupList })
 local step3 = button("Step 3: Watch equips for 60s", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 4, Parent = setupList })
-local copyBtn = button("Copy report to clipboard", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 5, Parent = setupList })
+local step4 = button("Step 4: Dump player data (after Step 3)", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 5, Parent = setupList })
+local copyBtn = button("Copy report to clipboard", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 7, Parent = setupList })
 label("Step 3: after clicking, equip a skin, wrap, charm and kill effect you OWN.",
-	{ Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 6, TextColor3 = C.dim, TextSize = 12, Parent = setupList })
+	{ Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 8, TextColor3 = C.dim, TextSize = 12, Parent = setupList })
 
 local function runStep(name, fn)
 	if busy then return status("Wait, a step is still running", C.bad) end
@@ -593,8 +650,9 @@ connect(step3.MouseButton1Click, function()
 							local parts = {}
 							for i = 1, args.n do
 								local a = args[i]
-								parts[i] = typeof(a) == "Instance" and a:GetFullName() or (typeof(a) .. ":" .. tostring(a))
+								parts[i] = dump(a, 3)
 							end
+							if self.Name == "EquipCosmetic" then lastEquip = args end
 							log(m .. " " .. self:GetFullName() .. "  " .. table.concat(parts, " | "))
 							flushReport()
 						end)
@@ -603,6 +661,20 @@ connect(step3.MouseButton1Click, function()
 				return old(self, ...)
 			end))
 		end
+		local dataRemotes = RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("Data")
+		local listeners = {}
+		for _, name in { "PlayerDataChanged", "PlayerDataAdded" } do
+			local r = dataRemotes and dataRemotes:FindFirstChild(name)
+			if r and r:IsA("RemoteEvent") then
+				listeners[#listeners + 1] = r.OnClientEvent:Connect(function(...)
+					local a = table.pack(...)
+					local parts = {}
+					for i = 1, a.n do parts[i] = dump(a[i], 4) end
+					log("OnClientEvent " .. name .. "  " .. table.concat(parts, " | "))
+					flushReport()
+				end)
+			end
+		end
 		spying = true
 		for left = 60, 1, -1 do
 			if not active then break end
@@ -610,6 +682,54 @@ connect(step3.MouseButton1Click, function()
 			task.wait(1)
 		end
 		spying = false -- hook stays installed but inert
+		for _, c in listeners do c:Disconnect() end
+	end)
+end)
+
+connect(step4.MouseButton1Click, function()
+	runStep("STEP 4 DATA", function()
+		discoverModules()
+		local lib, items = ctx.Modules.CosmeticLibrary, ctx.Modules.ItemLibrary
+		local pdc = ctx.Modules.PlayerDataController
+		assert(lib and items and pdc, "a module is missing, see Lead lines")
+		log("CosmeticLibrary.Types = " .. dump(lib.Types, 2))
+		local n = 0
+		for name, entry in lib.Cosmetics do
+			n += 1
+			if n <= 3 then log("Cosmetics[" .. tostring(name) .. "] = " .. dump(entry, 2)) end
+		end
+		log("Cosmetics count " .. n)
+		local probe = lastEquip and lastEquip[3]
+		if type(probe) == "string" and lib.Cosmetics[probe] then
+			log("Cosmetics[" .. probe .. "] = " .. dump(lib.Cosmetics[probe], 2))
+		end
+		local wname = lastEquip and lastEquip[1]
+		if type(wname) == "string" and items.Items[wname] then
+			log("Items[" .. wname .. "] = " .. dump(items.Items[wname], 1))
+		end
+		log("CurrentData = " .. dump(pdc.CurrentData, 2))
+		-- every path in CurrentData whose value is the cosmetic equipped in Step 3
+		if type(probe) == "string" then
+			local seen, hits = {}, 0
+			local function walk(t, path, depth)
+				if depth > 8 or seen[t] or hits > 20 then return end
+				seen[t] = true
+				for k, v in t do
+					local p = path .. "[" .. dump(k, 0) .. "]"
+					if v == probe then
+						hits += 1
+						log("PATH " .. p)
+					elseif type(v) == "table" then
+						walk(v, p, depth + 1)
+					end
+				end
+			end
+			walk(pdc.CurrentData, "CurrentData", 0)
+			log(("%d path(s) hold %q"):format(hits, probe))
+		else
+			log("no EquipCosmetic seen yet: run Step 3 and equip something first")
+		end
+		log("PlayerDataController keys: " .. dump(pdc, 1))
 	end)
 end)
 
@@ -643,9 +763,9 @@ if save.Unlock then
 end
 renderUnlock()
 if adaptersReady then discoverModules() reapply() end
-showTab(adaptersReady and "Skins" or "Setup")
+showTab("Setup")
 if not adaptersReady then
-	status("Loaded. Adapters UNSET: do the Setup steps.", C.bad)
+	status("Loaded. Unlock works; local equip needs Setup steps 3 and 4.", C.bad)
 elseif versionWarning then
 	status(versionWarning, C.bad)
 else
