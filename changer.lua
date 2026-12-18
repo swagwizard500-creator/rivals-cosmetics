@@ -1,0 +1,490 @@
+-- Rivals client-side cosmetics changer with GUI. Local visuals only; the server never sees an equip.
+-- Load: loadstring(game:HttpGet("<raw url of this file>"))()
+-- Every game-specific value is UNSET until filled from rivals_recon.txt (run recon.lua first).
+
+local CONFIG = {
+	PlaceId = nil,      -- from recon header; nil = skip check
+	PlaceVersion = nil, -- from recon header; nil = skip check
+
+	-- Module names to locate by name under ReplicatedStorage / PlayerScripts.
+	-- Names seen in another Rivals script's constants; UNCONFIRMED as real paths until recon shows them.
+	ModuleNames = { "PlayerDataController", "CosmeticLibrary", "WrapController" },
+
+	-- Ownership checks forced true for "Unlock all".
+	-- { module = "<ModuleName from ModuleNames>", fn = "<FunctionName>", ret = true }
+	Ownership = {},
+
+	-- Optional: swallow the game's own equip remote so equipping from the normal menu stays local.
+	EquipRemote = nil,  -- path array, e.g. {"ReplicatedStorage", "Remotes", "<Name>"}
+	EquipReturn = nil,  -- what InvokeServer should appear to return
+
+	-- Adapters. ctx = { Modules = {name = required table}, LocalPlayer = Player }
+	-- GetWeapons(ctx) -> { "WeaponName", ... }
+	-- GetItems(ctx, category, weapon) -> { "ItemName", ... }  category: "Skin" | "Wrap" | "Charm" | "Finisher"
+	-- EquipLocal(ctx, category, weapon, item)  -- weapon is nil for "Finisher"
+	-- OnEquipRemote(ctx, ...)                  -- receives swallowed equip remote args
+	GetWeapons = nil,
+	GetItems = nil,
+	EquipLocal = nil,
+	OnEquipRemote = nil,
+
+	ToggleKey = Enum.KeyCode.RightShift,
+	SaveFile = "rivals_cosmetics.json",
+}
+
+----------------------------------------------------------------------------------------------------
+local env = getgenv()
+if env.RivalsCosmetics then pcall(env.RivalsCosmetics.Unload) end
+
+assert(hookfunction and hookmetamethod and getnamecallmethod and checkcaller and newcclosure,
+	"executor lacks hookfunction/hookmetamethod/getnamecallmethod/checkcaller/newcclosure")
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local lp = Players.LocalPlayer
+
+if CONFIG.PlaceId and game.PlaceId ~= CONFIG.PlaceId then
+	error(("[cosmetics] wrong place %d, expected %d"):format(game.PlaceId, CONFIG.PlaceId))
+end
+local versionWarning = CONFIG.PlaceVersion and game.PlaceVersion ~= CONFIG.PlaceVersion
+	and ("PlaceVersion %d, config built for %d: re-run recon if broken"):format(game.PlaceVersion, CONFIG.PlaceVersion)
+
+local cleanup = {}   -- run in reverse on unload
+local active = true
+local function onCleanup(fn) cleanup[#cleanup + 1] = fn end
+local function connect(signal, fn)
+	local c = signal:Connect(fn)
+	onCleanup(function() c:Disconnect() end)
+	return c
+end
+
+----------------------------------------------------------------------------------------------------
+-- Module discovery
+local ctx = { Modules = {}, LocalPlayer = lp }
+local moduleStatus = {}
+do
+	local roots = { RS, lp:FindFirstChild("PlayerScripts") }
+	for _, name in CONFIG.ModuleNames do
+		local found
+		for _, root in roots do
+			if root then
+				for _, d in root:GetDescendants() do
+					if d.Name == name and d:IsA("ModuleScript") then found = d break end
+				end
+			end
+			if found then break end
+		end
+		if found then
+			local ok, lib = pcall(require, found)
+			if ok and type(lib) == "table" then
+				ctx.Modules[name] = lib
+				moduleStatus[#moduleStatus + 1] = ("found  %s"):format(found:GetFullName())
+			else
+				moduleStatus[#moduleStatus + 1] = ("require failed  %s: %s"):format(found:GetFullName(), tostring(lib))
+			end
+		else
+			moduleStatus[#moduleStatus + 1] = ("missing  %s"):format(name)
+		end
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Ownership hooks (installed/removed by the Unlock toggle)
+local ownershipHooks = {}
+local function removeOwnership()
+	for i = #ownershipHooks, 1, -1 do
+		local h = ownershipHooks[i]
+		pcall(hookfunction, h.f, h.orig)
+		ownershipHooks[i] = nil
+	end
+end
+local function installOwnership()
+	if #ownershipHooks > 0 then return true end
+	if #CONFIG.Ownership == 0 then return false, "CONFIG.Ownership is empty (UNSET)" end
+	for _, e in CONFIG.Ownership do
+		local lib = ctx.Modules[e.module]
+		local f = lib and lib[e.fn]
+		if type(f) ~= "function" then
+			removeOwnership()
+			return false, ("%s.%s not found"):format(tostring(e.module), tostring(e.fn))
+		end
+		local ret = e.ret == nil and true or e.ret
+		local ok, orig = pcall(hookfunction, f, function() return ret end)
+		if not ok then
+			removeOwnership()
+			return false, ("hook %s.%s failed: %s"):format(e.module, e.fn, tostring(orig))
+		end
+		ownershipHooks[#ownershipHooks + 1] = { f = f, orig = orig }
+	end
+	return true
+end
+onCleanup(removeOwnership)
+
+----------------------------------------------------------------------------------------------------
+-- Equip remote interception
+local remoteStatus = "off (EquipRemote unset)"
+if CONFIG.EquipRemote then
+	local cur = game
+	for i, name in CONFIG.EquipRemote do
+		cur = cur and ((i == 1) and game:GetService(name) or cur:WaitForChild(name, 10))
+	end
+	if cur and (cur:IsA("RemoteEvent") or cur:IsA("RemoteFunction")) and type(CONFIG.OnEquipRemote) == "function" then
+		local remote = cur
+		local old
+		old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+			if active and self == remote and not checkcaller() then
+				local m = getnamecallmethod()
+				if m == "FireServer" or m == "InvokeServer" then
+					local args = table.pack(...)
+					task.spawn(function()
+						local ok, e = pcall(CONFIG.OnEquipRemote, ctx, table.unpack(args, 1, args.n))
+						if not ok then warn("[cosmetics] OnEquipRemote:", e) end
+					end)
+					return CONFIG.EquipReturn
+				end
+			end
+			return old(self, ...)
+		end))
+		-- the hook can't be removed on every executor; active=false turns it into pass-through
+		remoteStatus = "on  " .. remote:GetFullName()
+	else
+		remoteStatus = "error: remote not found or OnEquipRemote unset"
+	end
+end
+
+----------------------------------------------------------------------------------------------------
+-- Saved selections: { Skin = {[weapon]=item}, Wrap = {...}, Charm = {...}, Finisher = {_ = item}, Unlock = bool }
+local save = { Skin = {}, Wrap = {}, Charm = {}, Finisher = {}, Unlock = false }
+if isfile and readfile and isfile(CONFIG.SaveFile) then
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG.SaveFile))
+	if ok and type(data) == "table" then
+		for k in save do
+			if type(data[k]) == type(save[k]) then save[k] = data[k] end
+		end
+	end
+end
+local function persist()
+	if writefile then pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode(save)) end
+end
+
+local adaptersReady = type(CONFIG.GetItems) == "function" and type(CONFIG.EquipLocal) == "function"
+	and type(CONFIG.GetWeapons) == "function"
+
+local function equip(category, weapon, item)
+	if not adaptersReady then return false, "adapters UNSET" end
+	local ok, e = pcall(CONFIG.EquipLocal, ctx, category, weapon, item)
+	if not ok then return false, tostring(e) end
+	save[category][weapon or "_"] = item
+	persist()
+	return true
+end
+
+----------------------------------------------------------------------------------------------------
+-- GUI
+local C = {
+	bg = Color3.fromRGB(18, 18, 24), panel = Color3.fromRGB(26, 26, 34), item = Color3.fromRGB(34, 34, 44),
+	hover = Color3.fromRGB(44, 44, 58), accent = Color3.fromRGB(120, 140, 255), text = Color3.fromRGB(235, 235, 245),
+	dim = Color3.fromRGB(150, 150, 165), good = Color3.fromRGB(90, 200, 120), bad = Color3.fromRGB(230, 90, 90),
+}
+
+local function new(class, props, children)
+	local inst = Instance.new(class)
+	for k, v in props do
+		if k ~= "Parent" then inst[k] = v end
+	end
+	for _, ch in children or {} do ch.Parent = inst end
+	inst.Parent = props.Parent
+	return inst
+end
+local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r or 6) }) end
+local function label(text, props)
+	props = props or {}
+	props.Text = text
+	props.BackgroundTransparency = 1
+	props.TextColor3 = props.TextColor3 or C.text
+	props.Font = props.Font or Enum.Font.Gotham
+	props.TextSize = props.TextSize or 13
+	props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+	return new("TextLabel", props)
+end
+local function button(text, props)
+	props = props or {}
+	props.Text = text
+	props.AutoButtonColor = false
+	props.BackgroundColor3 = props.BackgroundColor3 or C.item
+	props.TextColor3 = props.TextColor3 or C.text
+	props.Font = props.Font or Enum.Font.GothamMedium
+	props.TextSize = props.TextSize or 13
+	local b = new("TextButton", props, { corner(5) })
+	local base = props.BackgroundColor3
+	connect(b.MouseEnter, function() if b:GetAttribute("sel") ~= true then b.BackgroundColor3 = C.hover end end)
+	connect(b.MouseLeave, function() if b:GetAttribute("sel") ~= true then b.BackgroundColor3 = base end end)
+	return b
+end
+
+local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
+local screen = new("ScreenGui", { Name = HttpService:GenerateGUID(false), ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = guiParent })
+onCleanup(function() screen:Destroy() end)
+
+local main = new("Frame", { Size = UDim2.fromOffset(520, 380), Position = UDim2.new(0.5, -260, 0.5, -190),
+	BackgroundColor3 = C.bg, BorderSizePixel = 0, Parent = screen }, { corner(8),
+	new("UIStroke", { Color = C.hover, Thickness = 1 }) })
+
+local title = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, Parent = main })
+label("Rivals Cosmetics  (client-side)", { Size = UDim2.new(1, -80, 1, 0), Position = UDim2.fromOffset(12, 0),
+	Font = Enum.Font.GothamBold, TextSize = 14, Parent = title })
+local closeBtn = button("X", { Size = UDim2.fromOffset(26, 22), Position = UDim2.new(1, -32, 0, 6), Parent = title })
+local minBtn = button("–", { Size = UDim2.fromOffset(26, 22), Position = UDim2.new(1, -62, 0, 6), Parent = title })
+
+do -- dragging
+	local dragging, startPos, startInput
+	connect(title.InputBegan, function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, startPos, startInput = true, main.Position, i.Position
+		end
+	end)
+	connect(UIS.InputChanged, function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startInput
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	connect(UIS.InputEnded, function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+local tabBar = new("Frame", { Size = UDim2.new(1, -24, 0, 28), Position = UDim2.fromOffset(12, 36),
+	BackgroundTransparency = 1, Parent = main }, {
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6) }) })
+local body = new("Frame", { Size = UDim2.new(1, -24, 1, -104), Position = UDim2.fromOffset(12, 70),
+	BackgroundTransparency = 1, Parent = main })
+local statusBar = label("", { Size = UDim2.new(1, -24, 0, 22), Position = UDim2.new(0, 12, 1, -28),
+	TextColor3 = C.dim, TextSize = 12, Parent = main })
+local function status(text, color)
+	statusBar.Text = text
+	statusBar.TextColor3 = color or C.dim
+end
+
+local function scrollList(parent, props)
+	props.Parent = parent
+	props.BackgroundColor3 = C.panel
+	props.BorderSizePixel = 0
+	props.ScrollBarThickness = 4
+	props.CanvasSize = UDim2.new()
+	props.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	return new("ScrollingFrame", props, { corner(6),
+		new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
+		new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 10),
+			PaddingBottom = UDim.new(0, 6) }) })
+end
+local function clearList(list)
+	for _, ch in list:GetChildren() do
+		if ch:IsA("GuiButton") or ch:IsA("TextLabel") then ch:Destroy() end
+	end
+end
+local function setSelected(btn, on)
+	btn:SetAttribute("sel", on)
+	btn.BackgroundColor3 = on and C.accent or C.item
+end
+
+local pages, tabButtons = {}, {}
+local function showTab(name)
+	for n, p in pages do p.Visible = (n == name) end
+	for n, b in tabButtons do setSelected(b, n == name) end
+end
+local function addTab(name)
+	local page = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, Parent = body })
+	pages[name] = page
+	local b = button(name, { Size = UDim2.fromOffset(88, 26), Parent = tabBar })
+	tabButtons[name] = b
+	connect(b.MouseButton1Click, function() showTab(name) end)
+	return page
+end
+
+local function safeList(fn, ...)
+	local ok, res = pcall(fn, ctx, ...)
+	if ok and type(res) == "table" then return res end
+	return {}, ok and "adapter returned non-table" or tostring(res)
+end
+
+local function cosmeticPage(tabName, category, perWeapon)
+	local page = addTab(tabName)
+	local weaponList, currentWeapon
+	if perWeapon then
+		weaponList = scrollList(page, { Size = UDim2.new(0, 150, 1, 0) })
+	end
+	local x = perWeapon and 158 or 0
+	local search = new("TextBox", { Size = UDim2.new(1, -x, 0, 28), Position = UDim2.fromOffset(x, 0),
+		BackgroundColor3 = C.panel, TextColor3 = C.text, PlaceholderText = "Search " .. string.lower(tabName) .. "...",
+		PlaceholderColor3 = C.dim, Text = "", Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false,
+		Parent = page }, { corner(6), new("UIPadding", { PaddingLeft = UDim.new(0, 8) }) })
+	local itemList = scrollList(page, { Size = UDim2.new(1, -x, 1, -34), Position = UDim2.fromOffset(x, 34) })
+
+	local function renderItems()
+		clearList(itemList)
+		if not adaptersReady then
+			label("Adapters UNSET.\nRun recon.lua and fill GetWeapons / GetItems / EquipLocal.",
+				{ Size = UDim2.new(1, 0, 0, 40), TextColor3 = C.dim, TextWrapped = true, Parent = itemList })
+			return
+		end
+		if perWeapon and not currentWeapon then
+			label("Pick a weapon.", { Size = UDim2.new(1, 0, 0, 20), TextColor3 = C.dim, Parent = itemList })
+			return
+		end
+		local items, err = safeList(CONFIG.GetItems, category, currentWeapon)
+		if err then status("GetItems: " .. err, C.bad) end
+		local filter = string.lower(search.Text)
+		local key = currentWeapon or "_"
+		for i, item in items do
+			if i > 2000 then break end
+			local name = tostring(item)
+			if filter == "" or string.find(string.lower(name), filter, 1, true) then
+				local b = button(name, { Size = UDim2.new(1, 0, 0, 26), TextXAlignment = Enum.TextXAlignment.Left,
+					LayoutOrder = i, Parent = itemList }, nil)
+				new("UIPadding", { PaddingLeft = UDim.new(0, 8), Parent = b })
+				if save[category][key] == name then setSelected(b, true) end
+				connect(b.MouseButton1Click, function()
+					local ok, e = equip(category, currentWeapon, name)
+					if ok then
+						for _, other in itemList:GetChildren() do
+							if other:IsA("GuiButton") then setSelected(other, other == b) end
+						end
+						status(("Equipped %s%s"):format(name, currentWeapon and (" on " .. currentWeapon) or ""), C.good)
+					else
+						status("Equip failed: " .. e, C.bad)
+					end
+				end)
+			end
+		end
+	end
+	connect(search:GetPropertyChangedSignal("Text"), renderItems)
+
+	local function renderWeapons()
+		if not weaponList then return end
+		clearList(weaponList)
+		if not adaptersReady then return end
+		local weapons, err = safeList(CONFIG.GetWeapons)
+		if err then status("GetWeapons: " .. err, C.bad) end
+		for i, w in weapons do
+			local name = tostring(w)
+			local b = button(name, { Size = UDim2.new(1, 0, 0, 26), LayoutOrder = i, Parent = weaponList })
+			connect(b.MouseButton1Click, function()
+				currentWeapon = name
+				for _, other in weaponList:GetChildren() do
+					if other:IsA("GuiButton") then setSelected(other, other == b) end
+				end
+				renderItems()
+			end)
+		end
+	end
+
+	renderWeapons()
+	renderItems()
+	return { refresh = function() renderWeapons() renderItems() end }
+end
+
+local cosmeticPages = {
+	cosmeticPage("Skins", "Skin", true),
+	cosmeticPage("Wraps", "Wrap", true),
+	cosmeticPage("Charms", "Charm", true),
+	cosmeticPage("Kill Effects", "Finisher", false),
+}
+
+-- Settings page
+local settings = addTab("Settings")
+local settingsList = scrollList(settings, { Size = UDim2.fromScale(1, 1) })
+
+local unlockBtn = button("", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 1, Parent = settingsList })
+local function renderUnlock()
+	unlockBtn.Text = "Unlock all (visual): " .. (#ownershipHooks > 0 and "ON" or "OFF")
+	setSelected(unlockBtn, #ownershipHooks > 0)
+end
+connect(unlockBtn.MouseButton1Click, function()
+	if #ownershipHooks > 0 then
+		removeOwnership()
+		save.Unlock = false
+		status("Unlock all disabled")
+	else
+		local ok, e = installOwnership()
+		save.Unlock = ok
+		status(ok and "Unlock all enabled" or ("Unlock failed: " .. e), ok and C.good or C.bad)
+	end
+	persist()
+	renderUnlock()
+end)
+
+local reapplyBtn = button("Re-apply saved cosmetics", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 2, Parent = settingsList })
+local refreshBtn = button("Refresh lists", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 3, Parent = settingsList })
+local unloadBtn = button("Unload", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 4, TextColor3 = C.bad, Parent = settingsList })
+
+local info = {
+	("Toggle menu: %s"):format(CONFIG.ToggleKey.Name),
+	("Place %d  version %d"):format(game.PlaceId, game.PlaceVersion),
+	"Equip remote: " .. remoteStatus,
+	"Adapters: " .. (adaptersReady and "set" or "UNSET"),
+	("Ownership entries: %d"):format(#CONFIG.Ownership),
+}
+if versionWarning then info[#info + 1] = "WARNING: " .. versionWarning end
+for _, s in moduleStatus do info[#info + 1] = "Module " .. s end
+for i, s in info do
+	label(s, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 10 + i, TextColor3 = C.dim, TextSize = 12,
+		TextTruncate = Enum.TextTruncate.AtEnd, Parent = settingsList })
+end
+
+local function reapply()
+	if not adaptersReady then return status("Adapters UNSET, nothing to re-apply", C.bad) end
+	local n, fails = 0, 0
+	for category, map in save do
+		if type(map) == "table" then
+			for weapon, item in map do
+				local ok = pcall(CONFIG.EquipLocal, ctx, category, weapon ~= "_" and weapon or nil, item)
+				if ok then n += 1 else fails += 1 end
+			end
+		end
+	end
+	status(("Re-applied %d, failed %d"):format(n, fails), fails == 0 and C.good or C.bad)
+end
+connect(reapplyBtn.MouseButton1Click, reapply)
+connect(refreshBtn.MouseButton1Click, function()
+	for _, p in cosmeticPages do p.refresh() end
+	status("Lists refreshed")
+end)
+
+----------------------------------------------------------------------------------------------------
+-- Lifecycle
+local function unload()
+	if not active then return end
+	active = false
+	for i = #cleanup, 1, -1 do pcall(cleanup[i]) end
+	table.clear(cleanup)
+	env.RivalsCosmetics = nil
+end
+connect(unloadBtn.MouseButton1Click, unload)
+connect(closeBtn.MouseButton1Click, unload)
+connect(minBtn.MouseButton1Click, function() main.Visible = false end)
+connect(UIS.InputBegan, function(i, processed)
+	if not processed and i.KeyCode == CONFIG.ToggleKey then main.Visible = not main.Visible end
+end)
+
+env.RivalsCosmetics = { Unload = unload, Context = ctx }
+
+if save.Unlock then
+	local ok, e = installOwnership()
+	if not ok then status("Saved unlock failed: " .. e, C.bad) end
+end
+renderUnlock()
+if adaptersReady then reapply() end
+showTab("Skins")
+if not adaptersReady then
+	status("Loaded. Adapters UNSET: see Settings tab. Run recon.lua first.", C.bad)
+elseif versionWarning then
+	status(versionWarning, C.bad)
+else
+	status("Loaded. " .. CONFIG.ToggleKey.Name .. " toggles the menu.", C.good)
+end
