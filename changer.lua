@@ -90,9 +90,14 @@ local function dump(v, depth, seen)
 	return "{" .. table.concat(parts, ", ") .. "}"
 end
 
+local lines = { ("PlaceVersion %d"):format(game.PlaceVersion) } -- everything in DEBUG_FILE
+local function flushDebug()
+	if writefile then pcall(writefile, DEBUG_FILE, table.concat(lines, "\n")) end
+end
+
 local function saveDebug(replyArgs)
 	debugSaved = true
-	local lines = { ("PlaceVersion %d"):format(game.PlaceVersion), "EquipCosmetic " .. dump(pendingEquip, 3) }
+	lines[#lines + 1] = "EquipCosmetic " .. dump(pendingEquip, 3)
 	for i = 1, replyArgs.n do lines[#lines + 1] = ("PlayerDataChanged arg%d = %s"):format(i, dump(replyArgs[i], 5)) end
 	local pdcMod = find(lp, "PlayerScripts", "Controllers", "PlayerDataController")
 	local okP, pdc = pcall(require, pdcMod)
@@ -114,7 +119,49 @@ local function saveDebug(replyArgs)
 		end
 		walk(data, "CurrentData", 0)
 	end
-	if writefile then pcall(writefile, DEBUG_FILE, table.concat(lines, "\n")) end
+	flushDebug()
+end
+
+-- In a match the weapon model is built by the client item classes, not the inventory menu. These pass-through
+-- hooks log their first calls (args and results) so the in-match skin/wrap can be overridden next version.
+local spies = {}
+local function spy(module, fnName)
+	local okR, lib = pcall(require, module)
+	local f = okR and type(lib) == "table" and lib[fnName]
+	if type(f) ~= "function" or not hookfunction then
+		lines[#lines + 1] = "SPY skipped " .. module.Name .. "." .. fnName
+		return
+	end
+	local calls, orig = 0, nil
+	orig = hookfunction(f, function(...)
+		local r = table.pack(orig(...))
+		if calls < 3 and active then
+			calls += 1
+			local a = table.pack(...)
+			local parts = {}
+			for i = 1, a.n do parts[i] = dump(a[i], i == 1 and 1 or 2) end
+			local rets = {}
+			for i = 1, r.n do rets[i] = dump(r[i], 2) end
+			lines[#lines + 1] = ("CALL %s.%s(%s) -> %s"):format(module.Name, fnName, table.concat(parts, ", "),
+				table.concat(rets, ", "))
+			task.defer(flushDebug)
+		end
+		return table.unpack(r, 1, r.n)
+	end)
+	spies[#spies + 1] = { f = f, orig = orig }
+end
+do
+	local item = find(lp, "PlayerScripts", "Modules", "ClientReplicatedClasses", "ClientFighter", "ClientItem")
+	local vm = item and item:FindFirstChild("ClientViewModel")
+	if item then
+		spy(item, "GetViewModelDetails")
+		spy(item, "GetWrap")
+	end
+	if vm then
+		spy(vm, "new")
+		spy(vm, "GetWrap")
+	end
+	flushDebug()
 end
 
 if dataChanged then
@@ -227,6 +274,7 @@ local function unloadAll()
 	if not active then return end
 	active = false
 	lock()
+	for _, h in spies do pcall(hookfunction, h.f, h.orig) end
 	for _, c in connections do c:Disconnect() end
 	table.clear(connections)
 	screen:Destroy()
