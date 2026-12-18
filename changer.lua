@@ -23,7 +23,8 @@ local CONFIG = {
 	},
 
 	-- Optional: swallow the game's own equip remote so equipping from the normal menu stays local.
-	EquipRemote = nil,  -- path array, e.g. {"ReplicatedStorage", "Remotes", "<Name>"}
+	-- Confirmed in the Step 3 log: FireServer(weapon, type, cosmeticName, optionsTable). Swallowed only while Unlock all is ON.
+	EquipRemote = { "ReplicatedStorage", "Remotes", "Data", "EquipCosmetic" },
 	EquipReturn = nil,  -- what InvokeServer should appear to return
 
 	-- Adapters. ctx = { Modules = {name = required table}, LocalPlayer = Player }
@@ -58,9 +59,32 @@ local CONFIG = {
 		table.sort(out)
 		return out
 	end,
-	-- UNSET: needs the PlayerDataChanged format from Step 3 (see Setup tab).
-	EquipLocal = nil,
-	OnEquipRemote = nil,
+	-- shortcut: GUESSED slot search in CurrentData (unique table under the weapon's key holding a string at [category]);
+	-- replace with the exact path once Step 4 prints it.
+	EquipLocal = function(ctx, category, weapon, item)
+		local data = ctx.Modules.PlayerDataController.CurrentData
+		assert(type(data) == "table", "CurrentData not loaded yet")
+		local found, seen = {}, {}
+		local function walk(t, underWeapon, depth)
+			if depth > 7 or seen[t] then return end
+			seen[t] = true
+			local v = t[category]
+			if underWeapon and (type(v) == "string" or (type(v) == "table" and type(v.Name) == "string")) then
+				found[#found + 1] = t
+			end
+			for k, child in t do
+				if type(child) == "table" then walk(child, underWeapon or k == weapon, depth + 1) end
+			end
+		end
+		walk(data, false, 0)
+		assert(#found == 1, ("found %d slot(s) for %s/%s; run Setup Step 4 and send the report"):format(#found, weapon, category))
+		local slot = found[1]
+		if type(slot[category]) == "table" then slot[category].Name = item else slot[category] = item end
+	end,
+	OnEquipRemote = function(ctx, weapon, category, item)
+		local ok, e = pcall(ctx.EquipLocal, ctx, category, weapon, item)
+		if not ok then warn("[cosmetics] local equip failed:", e) end
+	end,
 
 	ToggleKey = Enum.KeyCode.RightShift,
 	SaveFile = "rivals_cosmetics.json",
@@ -93,7 +117,7 @@ end
 
 ----------------------------------------------------------------------------------------------------
 -- Module discovery
-local ctx = { Modules = {}, LocalPlayer = lp }
+local ctx = { Modules = {}, LocalPlayer = lp, EquipLocal = CONFIG.EquipLocal }
 local moduleStatus = {}
 local discovered = false
 local function discoverModules()
@@ -170,7 +194,7 @@ if CONFIG.EquipRemote and hookmetamethod and getnamecallmethod and checkcaller a
 		local remote = cur
 		local old
 		old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-			if active and self == remote and not checkcaller() then
+			if active and #ownershipHooks > 0 and self == remote and not checkcaller() then
 				local m = getnamecallmethod()
 				if m == "FireServer" or m == "InvokeServer" then
 					local args = table.pack(...)
