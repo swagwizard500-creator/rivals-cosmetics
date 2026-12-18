@@ -71,6 +71,11 @@ end
 local equipRemote = find(RS, "Remotes", "Data", "EquipCosmetic")
 local dataChanged = find(RS, "Remotes", "Data", "PlayerDataChanged")
 local pendingEquip, debugSaved = nil, false
+local hint -- panel status label, created with the GUI below
+local function notify(text)
+	if hint then hint.Text = text end
+	print("[unlock] " .. text)
+end
 
 local function dump(v, depth, seen)
 	seen = seen or {}
@@ -90,7 +95,13 @@ local function dump(v, depth, seen)
 	return "{" .. table.concat(parts, ", ") .. "}"
 end
 
-local lines = { ("PlaceVersion %d"):format(game.PlaceVersion) } -- everything in DEBUG_FILE
+-- appended across runs: re-executing after a teleport or rejoin must not wipe what was captured
+local lines = {}
+if isfile and readfile and isfile(DEBUG_FILE) then
+	local okR, old = pcall(readfile, DEBUG_FILE)
+	if okR and type(old) == "string" and #old < 500000 then lines[1] = old end
+end
+lines[#lines + 1] = ("--- run at %s, PlaceId %d, PlaceVersion %d"):format(os.date("%H:%M:%S"), game.PlaceId, game.PlaceVersion)
 local function flushDebug()
 	if writefile then pcall(writefile, DEBUG_FILE, table.concat(lines, "\n")) end
 end
@@ -98,6 +109,7 @@ end
 local function saveDebug(replyArgs)
 	debugSaved = true
 	lines[#lines + 1] = "EquipCosmetic " .. dump(pendingEquip, 3)
+	notify("Equip captured (1/2). Now play a match.")
 	for i = 1, replyArgs.n do lines[#lines + 1] = ("PlayerDataChanged arg%d = %s"):format(i, dump(replyArgs[i], 5)) end
 	local pdcMod = find(lp, "PlayerScripts", "Controllers", "PlayerDataController")
 	local okP, pdc = pcall(require, pdcMod)
@@ -145,6 +157,7 @@ local function spy(module, fnName)
 			lines[#lines + 1] = ("CALL %s.%s(%s) -> %s"):format(module.Name, fnName, table.concat(parts, ", "),
 				table.concat(rets, ", "))
 			task.defer(flushDebug)
+			if calls == 1 then notify("Match data captured (2/2). Send rivals_equip_debug.txt") end
 		end
 		return table.unpack(r, 1, r.n)
 	end)
@@ -225,7 +238,7 @@ local function makeButton(text, y, color)
 end
 local unlockBtn = makeButton("Unlock All: OFF", 36)
 local unloadBtn = makeButton("Unload", 74, BAD)
-local hint = new("TextLabel", { Size = UDim2.new(1, -24, 0, 30), Position = UDim2.fromOffset(12, 112),
+hint = new("TextLabel", { Size = UDim2.new(1, -24, 0, 30), Position = UDim2.fromOffset(12, 112),
 	BackgroundTransparency = 1, Text = TOGGLE_KEY.Name .. " to show / hide", TextColor3 = DIM,
 	Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true, Parent = main })
 
