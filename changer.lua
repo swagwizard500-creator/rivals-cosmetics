@@ -131,7 +131,13 @@ if equipRemote and hookmetamethod and getnamecallmethod and checkcaller and newc
 	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
 		if active and self == equipRemote and not checkcaller() and getnamecallmethod() == "FireServer" then
 			if #hooks > 0 then return nil end
-			if not debugSaved then pendingEquip = table.pack(...) end
+			if not debugSaved then
+				pendingEquip = table.pack(...)
+				-- fallback if no PlayerDataChanged reply arrives: still save the data paths
+				task.delay(3, function()
+					if not debugSaved and active then saveDebug(table.pack()) end
+				end)
+			end
 		end
 		return old(self, ...)
 	end))
