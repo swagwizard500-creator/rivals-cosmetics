@@ -1,6 +1,7 @@
 -- Rivals client-side cosmetics changer with GUI. Local visuals only; the server never sees an equip.
 -- Load: loadstring(game:HttpGet("<raw url of this file>"))()
--- Every game-specific value is UNSET until filled from rivals_recon.txt (run recon.lua first).
+-- Every game-specific value is UNSET until filled from the Setup tab's report (rivals_recon.txt).
+-- Nothing risky runs at load: module requires and hooks only happen when a button is clicked.
 
 local CONFIG = {
 	PlaceId = nil,      -- from recon header; nil = skip check
@@ -36,9 +37,6 @@ local CONFIG = {
 local env = getgenv()
 if env.RivalsCosmetics then pcall(env.RivalsCosmetics.Unload) end
 
-assert(hookfunction and hookmetamethod and getnamecallmethod and checkcaller and newcclosure,
-	"executor lacks hookfunction/hookmetamethod/getnamecallmethod/checkcaller/newcclosure")
-
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local UIS = game:GetService("UserInputService")
@@ -64,7 +62,10 @@ end
 -- Module discovery
 local ctx = { Modules = {}, LocalPlayer = lp }
 local moduleStatus = {}
-do
+local discovered = false
+local function discoverModules()
+	if discovered then return end
+	discovered = true
 	local roots = { RS, lp:FindFirstChild("PlayerScripts") }
 	for _, name in CONFIG.ModuleNames do
 		local found
@@ -103,6 +104,8 @@ end
 local function installOwnership()
 	if #ownershipHooks > 0 then return true end
 	if #CONFIG.Ownership == 0 then return false, "CONFIG.Ownership is empty (UNSET)" end
+	if not hookfunction then return false, "executor has no hookfunction" end
+	discoverModules()
 	for _, e in CONFIG.Ownership do
 		local lib = ctx.Modules[e.module]
 		local f = lib and lib[e.fn]
@@ -125,7 +128,7 @@ onCleanup(removeOwnership)
 ----------------------------------------------------------------------------------------------------
 -- Equip remote interception
 local remoteStatus = "off (EquipRemote unset)"
-if CONFIG.EquipRemote then
+if CONFIG.EquipRemote and hookmetamethod and getnamecallmethod and checkcaller and newcclosure then
 	local cur = game
 	for i, name in CONFIG.EquipRemote do
 		cur = cur and ((i == 1) and game:GetService(name) or cur:WaitForChild(name, 10))
@@ -431,7 +434,6 @@ local info = {
 	("Ownership entries: %d"):format(#CONFIG.Ownership),
 }
 if versionWarning then info[#info + 1] = "WARNING: " .. versionWarning end
-for _, s in moduleStatus do info[#info + 1] = "Module " .. s end
 for i, s in info do
 	label(s, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 10 + i, TextColor3 = C.dim, TextSize = 12,
 		TextTruncate = Enum.TextTruncate.AtEnd, Parent = settingsList })
@@ -457,6 +459,167 @@ connect(refreshBtn.MouseButton1Click, function()
 end)
 
 ----------------------------------------------------------------------------------------------------
+-- Setup tab: recon, one step per button so a crash points at the step that caused it
+local REPORT_FILE = "rivals_recon.txt"
+local KEYWORDS = { "cosmetic", "skin", "wrap", "charm", "finisher", "killeffect", "inventory", "owned",
+	"unlock", "equip", "playerdata", "item" }
+local report = {}
+local busy = false
+local scannedModules = {}
+
+local function matches(s)
+	s = string.lower(tostring(s))
+	for _, k in KEYWORDS do
+		if string.find(s, k, 1, true) then return true end
+	end
+	return false
+end
+local function flushReport()
+	if writefile then pcall(writefile, REPORT_FILE, table.concat(report, "\n")) end
+end
+local function log(line)
+	report[#report + 1] = line
+end
+
+local setup = addTab("Setup")
+local setupList = scrollList(setup, { Size = UDim2.fromScale(1, 1) })
+label("Do steps 1 to 3 in order, then click Copy report and paste it to me.",
+	{ Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1, TextColor3 = C.dim, TextSize = 12, Parent = setupList })
+local step1 = button("Step 1: Scan game (safe)", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 2, Parent = setupList })
+local step2 = button("Step 2: Read cosmetic modules", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 3, Parent = setupList })
+local step3 = button("Step 3: Watch equips for 60s", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 4, Parent = setupList })
+local copyBtn = button("Copy report to clipboard", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 5, Parent = setupList })
+label("Step 3: after clicking, equip a skin, wrap, charm and kill effect you OWN.",
+	{ Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 6, TextColor3 = C.dim, TextSize = 12, Parent = setupList })
+
+local function runStep(name, fn)
+	if busy then return status("Wait, a step is still running", C.bad) end
+	busy = true
+	status(name .. ": running...")
+	log("\n== " .. name .. " (started) ==")
+	flushReport() -- on disk before the risky part: after a crash the file ends at the step that caused it
+	task.spawn(function()
+		local ok, e = pcall(fn)
+		busy = false
+		flushReport()
+		if ok then
+			log("== " .. name .. " (finished) ==")
+			status(name .. ": done (" .. #report .. " lines)", C.good)
+		else
+			log("== " .. name .. " FAILED: " .. tostring(e))
+			status(name .. " failed: " .. tostring(e), C.bad)
+		end
+	end)
+end
+
+connect(step1.MouseButton1Click, function()
+	runStep("STEP 1 SCAN", function()
+		table.clear(scannedModules)
+		log(("PlaceId %d  PlaceVersion %d"):format(game.PlaceId, game.PlaceVersion))
+		log("Executor: " .. tostring(identifyexecutor and select(1, identifyexecutor()) or "unknown"))
+		local caps = {}
+		for _, n in { "hookfunction", "hookmetamethod", "getnamecallmethod", "checkcaller", "newcclosure",
+			"writefile", "setclipboard", "gethui" } do
+			caps[#caps + 1] = n .. "=" .. tostring(getgenv()[n] ~= nil)
+		end
+		log("Capabilities: " .. table.concat(caps, " "))
+		local nRemotes = 0
+		for _, root in { RS, lp:FindFirstChild("PlayerScripts") } do
+			if root then
+				for i, inst in root:GetDescendants() do
+					if i % 2000 == 0 then task.wait() end
+					local isRemote = inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")
+					if isRemote and nRemotes < 1500 then
+						nRemotes += 1
+						log(inst.ClassName .. " " .. inst:GetFullName())
+					elseif inst:IsA("ModuleScript") and matches(inst:GetFullName()) then
+						scannedModules[#scannedModules + 1] = inst
+						log("ModuleScript " .. inst:GetFullName())
+					end
+				end
+			end
+		end
+		log(("%d remotes, %d cosmetic-related modules"):format(nRemotes, #scannedModules))
+	end)
+end)
+
+connect(step2.MouseButton1Click, function()
+	runStep("STEP 2 MODULES", function()
+		assert(#scannedModules > 0, "run Step 1 first")
+		for _, mod in scannedModules do
+			log("-- requiring " .. mod:GetFullName())
+			flushReport() -- last line on disk names the module if require crashes
+			task.wait()
+			local ok, lib = pcall(require, mod)
+			if not ok then
+				log("   require failed: " .. tostring(lib))
+			elseif type(lib) ~= "table" then
+				log("   returns " .. typeof(lib))
+			else
+				local n = 0
+				for k, v in lib do
+					n += 1
+					if n > 300 then log("   ...truncated") break end
+					if type(v) == "function" then
+						local okA, argc, vararg = pcall(debug.info, v, "a")
+						log(("   %s  function(%s%s)"):format(tostring(k), okA and tostring(argc) or "?",
+							okA and vararg and ", ..." or ""))
+					else
+						log(("   %s  %s"):format(tostring(k), typeof(v)))
+					end
+				end
+			end
+		end
+		discoverModules()
+		for _, s in moduleStatus do log("Lead " .. s) end
+	end)
+end)
+
+local spying = false
+local spyHooked = false
+connect(step3.MouseButton1Click, function()
+	runStep("STEP 3 EQUIP WATCH", function()
+		assert(hookmetamethod and getnamecallmethod and checkcaller and newcclosure,
+			"executor lacks hookmetamethod/getnamecallmethod/checkcaller/newcclosure")
+		if not spyHooked then
+			spyHooked = true
+			local old
+			old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+				if spying and active and not checkcaller() then
+					local m = getnamecallmethod()
+					if m == "FireServer" or m == "InvokeServer" then
+						local args = table.pack(...)
+						task.spawn(function()
+							local parts = {}
+							for i = 1, args.n do
+								local a = args[i]
+								parts[i] = typeof(a) == "Instance" and a:GetFullName() or (typeof(a) .. ":" .. tostring(a))
+							end
+							log(m .. " " .. self:GetFullName() .. "  " .. table.concat(parts, " | "))
+							flushReport()
+						end)
+					end
+				end
+				return old(self, ...)
+			end))
+		end
+		spying = true
+		for left = 60, 1, -1 do
+			if not active then break end
+			status(("Watching equips: %ds left. Equip owned cosmetics now."):format(left))
+			task.wait(1)
+		end
+		spying = false -- hook stays installed but inert
+	end)
+end)
+
+connect(copyBtn.MouseButton1Click, function()
+	if not setclipboard then return status("Executor has no setclipboard; open " .. REPORT_FILE, C.bad) end
+	setclipboard(table.concat(report, "\n"))
+	status(("Copied %d lines. Paste them to me."):format(#report), C.good)
+end)
+
+----------------------------------------------------------------------------------------------------
 -- Lifecycle
 local function unload()
 	if not active then return end
@@ -479,10 +642,10 @@ if save.Unlock then
 	if not ok then status("Saved unlock failed: " .. e, C.bad) end
 end
 renderUnlock()
-if adaptersReady then reapply() end
-showTab("Skins")
+if adaptersReady then discoverModules() reapply() end
+showTab(adaptersReady and "Skins" or "Setup")
 if not adaptersReady then
-	status("Loaded. Adapters UNSET: see Settings tab. Run recon.lua first.", C.bad)
+	status("Loaded. Adapters UNSET: do the Setup steps.", C.bad)
 elseif versionWarning then
 	status(versionWarning, C.bad)
 else
